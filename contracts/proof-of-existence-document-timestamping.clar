@@ -6,9 +6,12 @@
 (define-constant ERR_INVALID_HASH (err u103))
 (define-constant ERR_INVALID_DESCRIPTION (err u104))
 (define-constant ERR_INVALID_PRINCIPAL (err u105))
+(define-constant ERR_TRANSFER_TO_SELF (err u106))
+(define-constant ERR_TRANSFER_LIMIT_EXCEEDED (err u107))
 
 (define-data-var total-documents uint u0)
 (define-data-var contract-paused bool false)
+(define-data-var total-transfers uint u0)
 
 (define-map document-proofs
   { document-hash: (buff 64) }
@@ -34,6 +37,21 @@
 (define-map admin-list
   { admin: principal }
   { authorized: bool }
+)
+
+(define-map document-transfers
+  { document-hash: (buff 64), transfer-id: uint }
+  {
+    from-owner: principal,
+    to-owner: principal,
+    transfer-block: uint,
+    transfer-timestamp: uint
+  }
+)
+
+(define-map document-transfer-count
+  { document-hash: (buff 64) }
+  { count: uint }
 )
 
 (define-public (submit-proof (document-hash (buff 64)) (description (string-ascii 256)))
@@ -142,6 +160,58 @@
   )
 )
 
+(define-public (transfer-document (document-hash (buff 64)) (new-owner principal))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (current-height stacks-block-height)
+      (current-time stacks-block-height)
+      (transfer-count (get count (default-to { count: u0 } (map-get? document-transfer-count { document-hash: document-hash }))))
+      (new-transfer-count (+ transfer-count u1))
+      (current-owner-count (get-user-document-count current-owner))
+      (new-owner-count (get-user-document-count new-owner))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq current-owner new-owner)) ERR_TRANSFER_TO_SELF)
+    (asserts! (<= new-transfer-count u10) ERR_TRANSFER_LIMIT_EXCEEDED)
+
+    (map-set document-proofs
+      { document-hash: document-hash }
+      (merge document-data { submitter: new-owner })
+    )
+
+    (map-set document-transfers
+      { document-hash: document-hash, transfer-id: new-transfer-count }
+      {
+        from-owner: current-owner,
+        to-owner: new-owner,
+        transfer-block: current-height,
+        transfer-timestamp: current-time
+      }
+    )
+
+    (map-set document-transfer-count
+      { document-hash: document-hash }
+      { count: new-transfer-count }
+    )
+
+    (map-set user-document-count
+      { user: current-owner }
+      { count: (- current-owner-count u1) }
+    )
+
+    (map-set user-document-count
+      { user: new-owner }
+      { count: (+ new-owner-count u1) }
+    )
+
+    (var-set total-transfers (+ (var-get total-transfers) u1))
+    (ok new-transfer-count)
+  )
+)
+
 (define-read-only (get-proof (document-hash (buff 64)))
   (map-get? document-proofs { document-hash: document-hash })
 )
@@ -239,9 +309,45 @@
   )
 )
 
+(define-read-only (get-transfer-history (document-hash (buff 64)) (transfer-id uint))
+  (map-get? document-transfers { document-hash: document-hash, transfer-id: transfer-id })
+)
+
+(define-read-only (get-document-transfer-count (document-hash (buff 64)))
+  (get count (default-to { count: u0 } (map-get? document-transfer-count { document-hash: document-hash })))
+)
+
+(define-read-only (get-total-transfers)
+  (var-get total-transfers)
+)
+
+(define-read-only (get-document-current-owner (document-hash (buff 64)))
+  (match (map-get? document-proofs { document-hash: document-hash })
+    document-data (some (get submitter document-data))
+    none
+  )
+)
+
+(define-read-only (has-been-transferred (document-hash (buff 64)))
+  (> (get-document-transfer-count document-hash) u0)
+)
+
+(define-read-only (get-latest-transfer (document-hash (buff 64)))
+  (let
+    (
+      (transfer-count (get-document-transfer-count document-hash))
+    )
+    (if (> transfer-count u0)
+      (map-get? document-transfers { document-hash: document-hash, transfer-id: transfer-count })
+      none
+    )
+  )
+)
+
 (define-read-only (get-document-stats)
   {
     total-documents: (var-get total-documents),
+    total-transfers: (var-get total-transfers),
     contract-paused: (var-get contract-paused),
     contract-owner: CONTRACT_OWNER
   }
