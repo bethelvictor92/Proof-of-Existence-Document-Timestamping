@@ -8,10 +8,14 @@
 (define-constant ERR_INVALID_PRINCIPAL (err u105))
 (define-constant ERR_TRANSFER_TO_SELF (err u106))
 (define-constant ERR_TRANSFER_LIMIT_EXCEEDED (err u107))
+(define-constant ERR_DOCUMENT_EXPIRED (err u108))
+(define-constant ERR_INVALID_EXPIRATION (err u109))
+(define-constant ERR_ALREADY_EXPIRED (err u110))
 
 (define-data-var total-documents uint u0)
 (define-data-var contract-paused bool false)
 (define-data-var total-transfers uint u0)
+(define-data-var total-renewals uint u0)
 
 (define-map document-proofs
   { document-hash: (buff 64) }
@@ -52,6 +56,26 @@
 (define-map document-transfer-count
   { document-hash: (buff 64) }
   { count: uint }
+)
+
+(define-map document-expiration
+  { document-hash: (buff 64) }
+  {
+    expiration-block: uint,
+    expiration-enabled: bool,
+    renewal-count: uint,
+    last-renewal-block: uint
+  }
+)
+
+(define-map document-renewal-history
+  { document-hash: (buff 64), renewal-id: uint }
+  {
+    renewed-by: principal,
+    renewal-block: uint,
+    new-expiration-block: uint,
+    previous-expiration-block: uint
+  }
 )
 
 (define-public (submit-proof (document-hash (buff 64)) (description (string-ascii 256)))
@@ -212,6 +236,95 @@
   )
 )
 
+(define-public (set-document-expiration (document-hash (buff 64)) (expiration-blocks uint))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (current-height stacks-block-height)
+      (new-expiration-block (+ current-height expiration-blocks))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+    (asserts! (> expiration-blocks u0) ERR_INVALID_EXPIRATION)
+
+    (map-set document-expiration
+      { document-hash: document-hash }
+      {
+        expiration-block: new-expiration-block,
+        expiration-enabled: true,
+        renewal-count: u0,
+        last-renewal-block: current-height
+      }
+    )
+
+    (ok new-expiration-block)
+  )
+)
+
+(define-public (renew-document (document-hash (buff 64)) (extension-blocks uint))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (current-height stacks-block-height)
+      (expiration-data (unwrap! (map-get? document-expiration { document-hash: document-hash }) ERR_INVALID_EXPIRATION))
+      (current-expiration (get expiration-block expiration-data))
+      (is-enabled (get expiration-enabled expiration-data))
+      (renewal-count (get renewal-count expiration-data))
+      (new-renewal-count (+ renewal-count u1))
+      (new-expiration-block (+ current-expiration extension-blocks))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+    (asserts! is-enabled ERR_INVALID_EXPIRATION)
+    (asserts! (> extension-blocks u0) ERR_INVALID_EXPIRATION)
+    (asserts! (>= current-height current-expiration) ERR_ALREADY_EXPIRED)
+
+    (map-set document-expiration
+      { document-hash: document-hash }
+      {
+        expiration-block: new-expiration-block,
+        expiration-enabled: true,
+        renewal-count: new-renewal-count,
+        last-renewal-block: current-height
+      }
+    )
+
+    (map-set document-renewal-history
+      { document-hash: document-hash, renewal-id: new-renewal-count }
+      {
+        renewed-by: tx-sender,
+        renewal-block: current-height,
+        new-expiration-block: new-expiration-block,
+        previous-expiration-block: current-expiration
+      }
+    )
+
+    (var-set total-renewals (+ (var-get total-renewals) u1))
+    (ok new-expiration-block)
+  )
+)
+
+(define-public (disable-document-expiration (document-hash (buff 64)))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (expiration-data (unwrap! (map-get? document-expiration { document-hash: document-hash }) ERR_INVALID_EXPIRATION))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+
+    (map-set document-expiration
+      { document-hash: document-hash }
+      (merge expiration-data { expiration-enabled: false })
+    )
+
+    (ok true)
+  )
+)
+
 (define-read-only (get-proof (document-hash (buff 64)))
   (map-get? document-proofs { document-hash: document-hash })
 )
@@ -344,10 +457,91 @@
   )
 )
 
+(define-read-only (get-expiration-info (document-hash (buff 64)))
+  (map-get? document-expiration { document-hash: document-hash })
+)
+
+(define-read-only (is-document-expired (document-hash (buff 64)))
+  (let
+    (
+      (current-height stacks-block-height)
+      (expiration-data (map-get? document-expiration { document-hash: document-hash }))
+    )
+    (match expiration-data
+      exp-info (and (get expiration-enabled exp-info) (< (get expiration-block exp-info) current-height))
+      false
+    )
+  )
+)
+
+(define-read-only (is-document-valid (document-hash (buff 64)))
+  (let
+    (
+      (document-exists-check (document-exists document-hash))
+      (is-expired (is-document-expired document-hash))
+    )
+    (and document-exists-check (not is-expired))
+  )
+)
+
+(define-read-only (get-blocks-until-expiration (document-hash (buff 64)))
+  (let
+    (
+      (current-height stacks-block-height)
+      (expiration-data (map-get? document-expiration { document-hash: document-hash }))
+    )
+    (match expiration-data
+      exp-info (if (get expiration-enabled exp-info)
+                 (let
+                   (
+                     (exp-block (get expiration-block exp-info))
+                   )
+                   (if (> exp-block current-height)
+                     (some (- exp-block current-height))
+                     (some u0)
+                   )
+                 )
+                 none
+               )
+      none
+    )
+  )
+)
+
+(define-read-only (get-renewal-history (document-hash (buff 64)) (renewal-id uint))
+  (map-get? document-renewal-history { document-hash: document-hash, renewal-id: renewal-id })
+)
+
+(define-read-only (get-document-renewal-count (document-hash (buff 64)))
+  (match (map-get? document-expiration { document-hash: document-hash })
+    exp-info (get renewal-count exp-info)
+    u0
+  )
+)
+
+(define-read-only (get-total-renewals)
+  (var-get total-renewals)
+)
+
+(define-read-only (has-expiration-enabled (document-hash (buff 64)))
+  (match (map-get? document-expiration { document-hash: document-hash })
+    exp-info (get expiration-enabled exp-info)
+    false
+  )
+)
+
+(define-read-only (get-last-renewal-block (document-hash (buff 64)))
+  (match (map-get? document-expiration { document-hash: document-hash })
+    exp-info (some (get last-renewal-block exp-info))
+    none
+  )
+)
+
 (define-read-only (get-document-stats)
   {
     total-documents: (var-get total-documents),
     total-transfers: (var-get total-transfers),
+    total-renewals: (var-get total-renewals),
     contract-paused: (var-get contract-paused),
     contract-owner: CONTRACT_OWNER
   }
