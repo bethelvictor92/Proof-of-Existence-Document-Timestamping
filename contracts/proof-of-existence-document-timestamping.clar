@@ -11,6 +11,8 @@
 (define-constant ERR_DOCUMENT_EXPIRED (err u108))
 (define-constant ERR_INVALID_EXPIRATION (err u109))
 (define-constant ERR_ALREADY_EXPIRED (err u110))
+(define-constant ERR_ALREADY_ENDORSED (err u111))
+(define-constant ERR_NOT_ENDORSED (err u112))
 
 (define-data-var total-documents uint u0)
 (define-data-var contract-paused bool false)
@@ -54,6 +56,16 @@
 )
 
 (define-map document-transfer-count
+  { document-hash: (buff 64) }
+  { count: uint }
+)
+
+(define-map document-endorsements
+  { document-hash: (buff 64), endorser: principal }
+  { endorsed: bool }
+)
+
+(define-map document-endorsement-count
   { document-hash: (buff 64) }
   { count: uint }
 )
@@ -546,3 +558,60 @@
     contract-owner: CONTRACT_OWNER
   }
 )
+
+(define-public (endorse-document (document-hash (buff 64)))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (already (is-some (map-get? document-endorsements { document-hash: document-hash, endorser: tx-sender })))
+      (current-count (get count (default-to { count: u0 } (map-get? document-endorsement-count { document-hash: document-hash }))))
+      (new-count (+ current-count u1))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq tx-sender current-owner)) ERR_UNAUTHORIZED)
+    (asserts! (not already) ERR_ALREADY_ENDORSED)
+
+    (map-set document-endorsements
+      { document-hash: document-hash, endorser: tx-sender }
+      { endorsed: true }
+    )
+
+    (map-set document-endorsement-count
+      { document-hash: document-hash }
+      { count: new-count }
+    )
+
+    (ok true)
+  )
+)
+
+(define-public (withdraw-endorsement (document-hash (buff 64)))
+  (let
+    (
+      (existing (map-get? document-endorsements { document-hash: document-hash, endorser: tx-sender }))
+      (current-count (get count (default-to { count: u0 } (map-get? document-endorsement-count { document-hash: document-hash }))))
+      (new-count (if (> current-count u0) (- current-count u1) u0))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-some existing) ERR_NOT_ENDORSED)
+
+    (map-delete document-endorsements { document-hash: document-hash, endorser: tx-sender })
+
+    (map-set document-endorsement-count
+      { document-hash: document-hash }
+      { count: new-count }
+    )
+
+    (ok true)
+  )
+)
+
+(define-read-only (has-endorsed (document-hash (buff 64)) (user principal))
+  (is-some (map-get? document-endorsements { document-hash: document-hash, endorser: user }))
+)
+
+(define-read-only (get-document-endorsement-count (document-hash (buff 64)))
+  (get count (default-to { count: u0 } (map-get? document-endorsement-count { document-hash: document-hash })))
+)
+ 
