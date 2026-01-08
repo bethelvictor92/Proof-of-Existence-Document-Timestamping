@@ -615,3 +615,115 @@
   (get count (default-to { count: u0 } (map-get? document-endorsement-count { document-hash: document-hash })))
 )
  
+(define-constant ERR_REQUEST_EXISTS (err u113))
+(define-constant ERR_NO_ACTIVE_REQUEST (err u114))
+(define-constant ERR_NOT_REQUESTED_OWNER (err u115))
+(define-constant ERR_STALE_REQUEST (err u116))
+
+(define-map transfer-requests
+  { document-hash: (buff 64) }
+  {
+    from-owner: principal,
+    to-owner: principal,
+    request-block: uint,
+    request-timestamp: uint
+  }
+)
+
+(define-public (request-transfer (document-hash (buff 64)) (proposed-owner principal))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (existing (map-get? transfer-requests { document-hash: document-hash }))
+      (current-height stacks-block-height)
+      (current-time stacks-block-height)
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+    (asserts! (not (is-eq current-owner proposed-owner)) ERR_TRANSFER_TO_SELF)
+    (asserts! (is-none existing) ERR_REQUEST_EXISTS)
+    (map-set transfer-requests
+      { document-hash: document-hash }
+      {
+        from-owner: current-owner,
+        to-owner: proposed-owner,
+        request-block: current-height,
+        request-timestamp: current-time
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (accept-transfer (document-hash (buff 64)))
+  (let
+    (
+      (request-data (unwrap! (map-get? transfer-requests { document-hash: document-hash }) ERR_NO_ACTIVE_REQUEST))
+      (desired-owner (get to-owner request-data))
+      (from-owner (get from-owner request-data))
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (current-height stacks-block-height)
+      (current-time stacks-block-height)
+      (transfer-count (get count (default-to { count: u0 } (map-get? document-transfer-count { document-hash: document-hash }))))
+      (new-transfer-count (+ transfer-count u1))
+      (current-owner-count (get-user-document-count current-owner))
+      (new-owner-count (get-user-document-count desired-owner))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender desired-owner) ERR_NOT_REQUESTED_OWNER)
+    (asserts! (is-eq current-owner from-owner) ERR_STALE_REQUEST)
+    (asserts! (<= new-transfer-count u10) ERR_TRANSFER_LIMIT_EXCEEDED)
+    (map-set document-proofs
+      { document-hash: document-hash }
+      (merge document-data { submitter: desired-owner })
+    )
+    (map-set document-transfers
+      { document-hash: document-hash, transfer-id: new-transfer-count }
+      {
+        from-owner: current-owner,
+        to-owner: desired-owner,
+        transfer-block: current-height,
+        transfer-timestamp: current-time
+      }
+    )
+    (map-set document-transfer-count
+      { document-hash: document-hash }
+      { count: new-transfer-count }
+    )
+    (map-set user-document-count
+      { user: current-owner }
+      { count: (- current-owner-count u1) }
+    )
+    (map-set user-document-count
+      { user: desired-owner }
+      { count: (+ new-owner-count u1) }
+    )
+    (var-set total-transfers (+ (var-get total-transfers) u1))
+    (map-delete transfer-requests { document-hash: document-hash })
+    (ok new-transfer-count)
+  )
+)
+
+(define-public (cancel-transfer-request (document-hash (buff 64)))
+  (let
+    (
+      (request-data (unwrap! (map-get? transfer-requests { document-hash: document-hash }) ERR_NO_ACTIVE_REQUEST))
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+    (map-delete transfer-requests { document-hash: document-hash })
+    (ok true)
+  )
+)
+
+(define-read-only (get-transfer-request (document-hash (buff 64)))
+  (map-get? transfer-requests { document-hash: document-hash })
+)
+
+(define-read-only (has-transfer-request (document-hash (buff 64)))
+  (is-some (map-get? transfer-requests { document-hash: document-hash }))
+)
