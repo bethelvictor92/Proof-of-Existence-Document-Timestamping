@@ -13,6 +13,9 @@
 (define-constant ERR_ALREADY_EXPIRED (err u110))
 (define-constant ERR_ALREADY_ENDORSED (err u111))
 (define-constant ERR_NOT_ENDORSED (err u112))
+ 
+(define-constant ERR_INVALID_CID (err u117))
+(define-constant ERR_CID_TAKEN (err u118))
 
 (define-data-var total-documents uint u0)
 (define-data-var contract-paused bool false)
@@ -88,6 +91,16 @@
     new-expiration-block: uint,
     previous-expiration-block: uint
   }
+)
+ 
+(define-map document-cid
+  { document-hash: (buff 64) }
+  { cid: (string-ascii 128) }
+)
+ 
+(define-map cid-index
+  { cid: (string-ascii 128) }
+  { document-hash: (buff 64) }
 )
 
 (define-public (submit-proof (document-hash (buff 64)) (description (string-ascii 256)))
@@ -726,4 +739,54 @@
 
 (define-read-only (has-transfer-request (document-hash (buff 64)))
   (is-some (map-get? transfer-requests { document-hash: document-hash }))
+)
+ 
+(define-public (set-document-cid (document-hash (buff 64)) (cid (string-ascii 128)))
+  (let
+    (
+      (document-data (unwrap! (map-get? document-proofs { document-hash: document-hash }) ERR_DOCUMENT_NOT_FOUND))
+      (current-owner (get submitter document-data))
+      (existing (map-get? document-cid { document-hash: document-hash }))
+      (existing-index (map-get? cid-index { cid: cid }))
+    )
+    (asserts! (not (var-get contract-paused)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender current-owner) ERR_UNAUTHORIZED)
+    (asserts! (> (len cid) u0) ERR_INVALID_CID)
+    (match existing-index
+      idx (asserts! (is-eq (get document-hash idx) document-hash) ERR_CID_TAKEN)
+      true
+    )
+    (match existing
+      data (begin (map-delete cid-index { cid: (get cid data) }) true)
+      true
+    )
+    (map-set document-cid
+      { document-hash: document-hash }
+      { cid: cid }
+    )
+    (map-set cid-index
+      { cid: cid }
+      { document-hash: document-hash }
+    )
+    (ok true)
+  )
+)
+ 
+(define-read-only (get-document-cid (document-hash (buff 64)))
+  (match (map-get? document-cid { document-hash: document-hash })
+    data (some (get cid data))
+    none
+  )
+)
+ 
+(define-read-only (get-document-by-cid (cid (string-ascii 128)))
+  (let
+    (
+      (index (map-get? cid-index { cid: cid }))
+    )
+    (match index
+      idx (map-get? document-proofs { document-hash: (get document-hash idx) })
+      none
+    )
+  )
 )
